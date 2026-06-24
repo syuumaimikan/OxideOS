@@ -1,10 +1,16 @@
 #![no_main]
 
-mod font;
-
-use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
+use uefi::boot::{self, MemoryType, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
+use uefi::mem::memory_map::MemoryMap;
 use uefi::prelude::*;
 use uefi::proto::console::gop::GraphicsOutput;
+
+static mut NEXT_PAGE: u64 = 0;
+const PAGE_COUNT: usize = 1024;
+static mut BITMAP: [u8; PAGE_COUNT] = [0; PAGE_COUNT];
+static mut BASE_ADDR: u64 = 0;
+static mut HEAP_START: u64 = 0;
+static mut HEAP_OFFSET: u64 = 0;
 
 struct Window {
     title: &'static str,
@@ -12,6 +18,40 @@ struct Window {
     y: usize,
     width: usize,
     height: usize,
+}
+
+fn alloc_page() -> Option<u64> {
+    unsafe {
+        for i in 0..PAGE_COUNT {
+            if BITMAP[i] == 0 {
+                BITMAP[i] = 1;
+
+                return Some(BASE_ADDR + (i as u64 * 0x1000));
+            }
+        }
+    }
+
+    None
+}
+
+fn free_page(addr: u64) {
+    unsafe {
+        let page = ((addr - BASE_ADDR) / 0x1000) as usize;
+
+        if page < PAGE_COUNT {
+            BITMAP[page] = 0;
+        }
+    }
+}
+
+fn heap_alloc(size: u64) -> Option<u64> {
+    unsafe {
+        let addr = HEAP_START + HEAP_OFFSET;
+
+        HEAP_OFFSET += size;
+
+        Some(addr)
+    }
 }
 
 fn put_pixel(fb_ptr: *mut u8, stride: usize, x: usize, y: usize, r: u8, g: u8, b: u8) {
@@ -46,7 +86,7 @@ fn draw_rect(
 fn draw_window(fb_ptr: *mut u8, stride: usize, x: usize, y: usize, w: usize, h: usize) {
     draw_rect(fb_ptr, stride, x, y, w, h, 220, 220, 220);
     draw_rect(fb_ptr, stride, x, y, w, 24, 40, 80, 200);
-    // 枠線
+
     draw_rect(fb_ptr, stride, x, y, w, 2, 0, 0, 0);
     draw_rect(fb_ptr, stride, x, y + h - 2, w, 2, 0, 0, 0);
     draw_rect(fb_ptr, stride, x, y, 2, h, 0, 0, 0);
@@ -62,98 +102,34 @@ fn draw_window_struct(fb_ptr: *mut u8, stride: usize, window: &Window) {
         window.width,
         window.height,
     );
-
-    draw_text(fb_ptr, stride, window.x + 8, window.y + 8, window.title);
-}
-
-fn draw_char_t(fb_ptr: *mut u8, stride: usize, x: usize, y: usize) {
-    let bitmap = [
-        0b11111111, 0b00011000, 0b00011000, 0b00011000, 0b00011000, 0b00011000, 0b00011000,
-        0b00000000,
-    ];
-
-    for (row, bits) in bitmap.iter().enumerate() {
-        for col in 0..8 {
-            if bits & (1 << (7 - col)) != 0 {
-                put_pixel(fb_ptr, stride, x + col, y + row, 255, 255, 255);
-            }
-        }
-    }
-}
-
-fn draw_char(fb_ptr: *mut u8, stride: usize, x: usize, y: usize, ch: char) {
-    let bitmap = match ch {
-        'T' => &font::FONT_T,
-        'e' => &font::FONT_E,
-        'r' => &font::FONT_R,
-        _ => return,
-    };
-
-    for (row, bits) in bitmap.iter().enumerate() {
-        for col in 0..8 {
-            if bits & (1 << (7 - col)) != 0 {
-                put_pixel(fb_ptr, stride, x + col, y + row, 255, 255, 255);
-            }
-        }
-    }
-}
-
-fn draw_text(fb_ptr: *mut u8, stride: usize, x: usize, y: usize, text: &str) {
-    let mut cursor_x = x;
-
-    for ch in text.chars() {
-        draw_char(fb_ptr, stride, cursor_x, y, ch);
-
-        cursor_x += 8;
-    }
 }
 
 #[entry]
 fn main() -> Status {
     uefi::println!("OxideOS booted");
 
-    let gop_handle = match boot::get_handle_for_protocol::<GraphicsOutput>() {
-        Ok(handle) => {
-            uefi::println!("GOP handle OK");
-            handle
-        }
-        Err(e) => {
-            uefi::println!("GOP handle Error: {:?}", e.status());
-            loop {}
-        }
-    };
-
+    let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>().unwrap();
     let image_handle = boot::image_handle();
 
     let mut gop: ScopedProtocol<GraphicsOutput> = unsafe {
-        match boot::open_protocol(
+        boot::open_protocol(
             OpenProtocolParams {
                 handle: gop_handle,
                 agent: image_handle,
                 controller: None,
             },
             OpenProtocolAttributes::GetProtocol,
-        ) {
-            Ok(gop) => {
-                uefi::println!("GOP open OK");
-                gop
-            }
-            Err(e) => {
-                uefi::println!("GOP open Error: {:?}", e.status());
-                loop {}
-            }
-        }
+        )
+        .unwrap()
     };
 
     let mode = gop.current_mode_info();
     let (width, height) = mode.resolution();
+    let stride = mode.stride();
 
     uefi::println!("Resolution: {}x{}", width, height);
 
-    let stride = mode.stride();
-
     let mut fb = gop.frame_buffer();
-
     uefi::println!("Framebuffer size: {} bytes", fb.size());
 
     let fb_size = fb.size();
@@ -168,19 +144,131 @@ fn main() -> Status {
         }
     }
 
-    let windows = [
-        Window {
-            title: "Ter",
-            x: 100,
-            y: 100,
-            width: 400,
-            height: 300,
-        },
-    ];
+    let heap_page = alloc_page().unwrap();
 
-    for w in &windows {
-        draw_window_struct(fb_ptr, stride, w);
+    unsafe {
+        HEAP_START = heap_page;
+        HEAP_OFFSET = 0;
     }
+
+    uefi::println!("Heap Start: 0x{:x}", heap_page);
+
+    let memory_map = boot::memory_map(MemoryType::LOADER_DATA).unwrap();
+
+    let mut count = 0;
+    let mut usable_count = 0;
+    let mut usable_pages: u64 = 0;
+    let mut first_page: Option<u64> = None;
+
+    for desc in memory_map.entries() {
+        count += 1;
+
+        if desc.ty == MemoryType::CONVENTIONAL {
+            usable_count += 1;
+            usable_pages += desc.page_count;
+
+            if first_page.is_none() {
+                first_page = Some(desc.phys_start);
+            }
+        }
+    }
+
+    uefi::println!("Memory Regions: {}", count);
+    uefi::println!("Usable Regions: {}", usable_count);
+    uefi::println!("Usable Memory: {} MB", usable_pages * 4096 / 1024 / 1024);
+
+    if let Some(addr) = first_page {
+        uefi::println!("First Usable Page: 0x{:x}", addr);
+
+        unsafe {
+            NEXT_PAGE = addr;
+        }
+    }
+    if let Some(addr) = first_page {
+        unsafe {
+            BASE_ADDR = addr;
+        }
+    }
+
+    let p1 = alloc_page().unwrap();
+    let p2 = alloc_page().unwrap();
+    let p3 = alloc_page().unwrap();
+
+    uefi::println!("P1=0x{:x}", p1);
+    uefi::println!("P2=0x{:x}", p2);
+    uefi::println!("P3=0x{:x}", p3);
+
+    free_page(p2);
+
+    let p4 = alloc_page().unwrap();
+
+    uefi::println!("P4=0x{:x}", p4);
+
+    let page = alloc_page().unwrap();
+
+    uefi::println!("Allocated page: 0x{:x}", page);
+
+    unsafe {
+        let ptr = page as *mut u64;
+
+        *ptr = 12345;
+    }
+
+    unsafe {
+        let ptr = page as *mut u64;
+
+        let value = *ptr;
+
+        uefi::println!("Read value: {}", value);
+    }
+
+    let a = heap_alloc(16).unwrap();
+    let b = heap_alloc(32).unwrap();
+    let c = heap_alloc(64).unwrap();
+
+    uefi::println!("A=0x{:x}", a);
+    uefi::println!("B=0x{:x}", b);
+    uefi::println!("C=0x{:x}", c);
+
+    let ptr = heap_alloc(8).unwrap();
+
+    uefi::println!("Heap Ptr = 0x{:x}", ptr);
+    unsafe {
+        *(ptr as *mut u64) = 999;
+    }
+    unsafe {
+        let value = *(ptr as *mut u64);
+
+        uefi::println!("Value = {}", value);
+    }
+
+    // let windows = [
+    //     Window {
+    //         title: "Terminal",
+    //         x: 100,
+    //         y: 100,
+    //         width: 400,
+    //         height: 300,
+    //     },
+    //     Window {
+    //         title: "FileManager",
+    //         x: 250,
+    //         y: 180,
+    //         width: 300,
+    //         height: 200,
+    //     },
+    //     Window {
+    //         title: "Settings",
+    //         x: 500,
+    //         y: 120,
+    //         width: 250,
+    //         height: 250,
+    //     },
+    // ];
+
+    // for w in &windows {
+    //     draw_window_struct(fb_ptr, stride, w);
+    // }
 
     loop {}
 }
